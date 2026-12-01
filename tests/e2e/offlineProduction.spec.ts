@@ -57,8 +57,9 @@ test('cold-starts local inference and renders the aligned hologram without exter
   }
   await page.screenshot({ path: testInfo.outputPath('celly-offline-hologram.png') });
   await page.evaluate(() => window.__celly!.clearInjectedHands());
-  await page.getByRole('button', { name: 'Knowledge', exact: true }).click();
-  await expect(page.locator('[data-page="knowledge"]')).toHaveAttribute('aria-current', 'page');
+  const knowledgeTab = page.getByRole('button', { name: 'Knowledge', exact: true });
+  await knowledgeTab.click();
+  await expect(knowledgeTab).toHaveAttribute('aria-current', 'page');
   expect(remote).toEqual([]);
   expect(errors).toEqual([]);
 });
