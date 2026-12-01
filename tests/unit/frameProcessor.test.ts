@@ -46,6 +46,13 @@ function rawHand(tip: Vec3 = point(0.5, 0.5)): RawHand {
   return { handedness: 'Right', score: 0.9, landmarks: landmarks(tip), worldLandmarks: [] };
 }
 
+/** A hand whose thumb sits on the index tip: a still-closed hand reads as a full pinch. */
+function closedHand(tip: Vec3 = point(0.6, 0.4)): RawHand {
+  const hand = rawHand(tip);
+  hand.landmarks[4] = hand.landmarks[8];
+  return hand;
+}
+
 function frame(side: 'left' | 'right', overrides: Partial<HandFrame> = {}): HandFrame {
   return {
     side,
@@ -156,27 +163,21 @@ describe('FrameProcessor — hand-loss tolerance', () => {
     fp.buildFrames({ hands: [rawHand()], tMs: 0 }, 1 / 60, t, VIEWPORT);
     expect(fp.frames).toHaveLength(1);
 
-    // Still inside the bridge window: the same pose is replayed unchanged, never turned into
-    // a release. Re-detection gaps of a few frames are normal in MediaPipe VIDEO mode.
+    // Still inside the bridge window: the same pose is replayed, never turned into a release.
+    // Re-detection gaps of a few frames are normal in MediaPipe VIDEO mode.
     fp.buildFrames(null, 1 / 60, t + 300, VIEWPORT);
     expect(fp.frames).toHaveLength(1);
     expect(fp.frames[0].present).toBe(true);
     expect(fp.frames[0].pinchStart).toBe(false);
     expect(fp.frames[0].pinchEnd).toBe(false);
 
-    // A single missed tick past the window is still bridged by the consecutive-miss grace: the
-    // hand must not be retired on one dropped detection (2nd miss here).
+    // Past the 850 ms draw window the hand is retired with a single `lost` transition.
     fp.buildFrames(null, 1 / 60, t + 900, VIEWPORT);
-    expect(fp.frames).toHaveLength(1);
-    expect(fp.frames[0].present).toBe(true);
-
-    // Past the window (850 ms) AND past the miss grace (3rd consecutive miss): one lost frame.
-    fp.buildFrames(null, 1 / 60, t + 1000, VIEWPORT);
     expect(fp.frames).toHaveLength(1);
     expect(fp.frames[0].present).toBe(false);
     expect(fp.frames[0].lost).toBe(true);
 
-    // And it is emitted only once.
+    // The transition is emitted once; after it the hand is simply gone.
     fp.buildFrames(null, 1 / 60, t + 1100, VIEWPORT);
     expect(fp.frames).toHaveLength(0);
   });
@@ -259,6 +260,63 @@ describe('FrameProcessor — aim locks', () => {
     });
     fp.clearAimLock('right');
     expect(fp.aimLocks.has('right')).toBe(false);
+  });
+});
+
+describe('FrameProcessor — held poses', () => {
+  it('drops a held pose from the interaction set without inventing a release', () => {
+    const fp = processor();
+    fp.buildFrames({ hands: [rawHand()], tMs: 0 }, 1 / 60, 0, VIEWPORT);
+    expect(fp.frames[0].held).toBeUndefined();
+
+    // Still drawn for a beat (grace), and not yet interaction-frozen.
+    fp.buildFrames(null, 1 / 60, 100, VIEWPORT);
+    expect(fp.frames).toHaveLength(1);
+    expect(fp.frames[0].held).toBe('grace');
+    expect(fp.frames[0].pinching).toBe(false);
+
+    // Past the 180 ms input gap the pose stays drawn but can no longer drive selection.
+    fp.buildFrames(null, 1 / 60, 400, VIEWPORT);
+    expect(fp.frames[0].held).toBe('stale');
+    expect(fp.frames[0].pinching).toBe(false);
+    expect(fp.frames[0].pinchValue).toBe(0);
+
+    // A fresh detection of an OPEN hand re-enables selection immediately.
+    fp.buildFrames({ hands: [rawHand(point(0.6, 0.4))], tMs: 500 }, 1 / 60, 500, VIEWPORT);
+    expect(fp.frames[0].held).toBeUndefined();
+    expect(fp.frames[0].present).toBe(true);
+  });
+
+  it('requires an explicit open before a re-detected hand can pinch again', () => {
+    const fp = processor();
+    fp.buildFrames({ hands: [closedHand()], tMs: 0 }, 1 / 60, 0, VIEWPORT);
+    expect(fp.frames[0].pinching).toBe(true);
+
+    fp.buildFrames(null, 1 / 60, 400, VIEWPORT);
+    expect(fp.frames[0].held).toBe('stale');
+
+    // A detection 500 ms later is a re-acquisition, not a continuation: the disarmed hand must
+    // be seen OPEN before it can pinch again, otherwise a hand that vanishes while pinched
+    // fires a selection the moment it comes back.
+    fp.buildFrames({ hands: [closedHand()], tMs: 500 }, 1 / 60, 500, VIEWPORT);
+    expect(fp.frames[0].pinching).toBe(false);
+    expect(fp.frames[0].pinchStart).toBe(false);
+
+    // Opening the fingers re-arms the hand for the next gesture.
+    fp.buildFrames({ hands: [rawHand(point(0.6, 0.4))], tMs: 600 }, 1 / 60, 600, VIEWPORT);
+    fp.buildFrames({ hands: [closedHand()], tMs: 700 }, 1 / 60, 700, VIEWPORT);
+    expect(fp.frames[0].pinching).toBe(true);
+    expect(fp.frames[0].pinchStart).toBe(true);
+  });
+
+  it('keeps a slow but continuous tracker usable', () => {
+    // A 5 fps tracker delivers a detection every 200 ms: below the re-acquisition threshold, so
+    // the pinch state survives the cadence instead of demanding a reopen between every frame.
+    const fp = processor();
+    for (let i = 0; i < 4; i += 1) {
+      fp.buildFrames({ hands: [closedHand()], tMs: 0 }, 1 / 60, i * 200, VIEWPORT);
+    }
+    expect(fp.frames[0].pinching).toBe(true);
   });
 });
 
@@ -406,11 +464,11 @@ describe('FrameProcessor — gesture stepping', () => {
     expect(swapped.gestureFrame).not.toBeNull();
   });
 
-  it('forgets hand-side calibration on reset', () => {
+  it('forgets hand-side calibration on a session reset', () => {
     const fp = processor();
     fp.buildFrames({ hands: [rawHand()], tMs: 0 }, 1 / 60, 0, VIEWPORT);
     expect(fp.frames[0].side).toBe('right');
-    fp.resetHandSides();
+    fp.resetTracking();
     fp.buildFrames({ hands: [rawHand()], tMs: 16 }, 1 / 60, 16, VIEWPORT);
     expect(fp.frames[0].side).toBe('right');
   });

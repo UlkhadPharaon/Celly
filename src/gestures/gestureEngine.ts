@@ -1,4 +1,4 @@
-﻿import type { GestureContext, GestureFrame, GestureState, HandFrame, HandSide, Intent, Vec2 } from '../types';
+import type { GestureContext, GestureFrame, GestureState, HandFrame, HandSide, Intent, Vec2 } from '../types';
 import { dist2 } from '../core/math';
 import { GESTURE_HINTS } from './hints';
 
@@ -32,7 +32,7 @@ export const DEFAULT_GESTURE: GestureEngineConfig = {
   // overall sensitivity, in radians per normalised unit of palm travel. The previous value was
   // further attenuated downstream, so the cell barely moved; with that removed, 3.2 gives a
   // deliberate 10 cm sweep roughly a third of a turn, and the light smoothing keeps it locked to
-    // the hand instead of lagging behind it.
+  // the hand instead of lagging behind it.
   rotateGain: 3.2,
   scaleSmooth: 0.35,
   rotateSmooth: 0.2,
@@ -87,6 +87,8 @@ export class GestureEngine {
   private lastPalm: { x: number; y: number } | null = null;
   private lastHover: string | null = null;
   private lastHoverKind: 'ui' | 'scene' = 'ui';
+  /** Which hand currently owns the in-flight gesture, so the other hand cannot finish it. */
+  private primarySide: HandSide | null = null;
   private dwellSince = 0;
   private dwellFired = false;
   private pinchLog: PinchEvent[] = [];
@@ -101,6 +103,8 @@ export class GestureEngine {
     this.lastPalm = null;
     this.rotateDelta = { x: 0, y: 0 };
     this.lastHover = null;
+    this.lastHoverKind = 'ui';
+    this.primarySide = null;
     this.dwellSince = 0;
     this.dwellFired = false;
     this.pinchLog = [];
@@ -111,13 +115,51 @@ export class GestureEngine {
     return this.pinchLog.slice(-20);
   }
 
+  /**
+   * Abandon the incomplete actions of one hand WITHOUT emitting their release side effects.
+   *
+   * Called by the pipeline when a hand goes stale (its pose is still drawn but no longer live):
+   * a dropped detection must not read as a deliberate release, or a held pinch turns into a
+   * phantom click / selection / un-selection the user never asked for.
+   */
+  cancelHand(side: HandSide, t: number): void {
+    if (this.primarySide === side) {
+      this.clickCandidate = null;
+      this.swipe = null;
+      this.lastHover = null;
+      this.dwellSince = t;
+      this.dwellFired = false;
+    }
+    if (side === 'left' || this.state === 'SCALING') this.lastPalm = null;
+    if (this.state === 'SCALING') {
+      // A two-hand gesture cannot continue on one live hand.
+      this.state = 'COOLDOWN';
+      this.cooldownUntil = t + this.cfg.twoHandCooldownMs;
+    }
+  }
+
   step(ctx: GestureContext): GestureFrame {
     const intents: Intent[] = [];
-    const right = ctx.hands.find((h) => h.present && h.side === 'right') ?? null;
-    const left = ctx.hands.find((h) => h.present && h.side === 'left') ?? null;
+    // A stale pose (drawn but not live) never drives a gesture — see FrameProcessor's
+    // `held: 'stale'` mark.
+    const right = ctx.hands.find((h) => h.present && h.held !== 'stale' && h.side === 'right') ?? null;
+    const left = ctx.hands.find((h) => h.present && h.held !== 'stale' && h.side === 'left') ?? null;
     const primary: HandFrame | null = right ?? left;
     const primaryIsLeft = !right;
     const bothPinching = !!(right?.pinching && left?.pinching);
+    // Only a pair seen fresh on the SAME frame starts a scale: a still-closed re-detection on
+    // one hand while the other half keeps an old pose must not begin a two-hand gesture.
+    const freshPair = !right?.held && !left?.held;
+
+    if (this.primarySide !== (primary?.side ?? null)) {
+      // The other hand must never finish a UI press, swipe or dwell started by this one.
+      this.clickCandidate = null;
+      this.swipe = null;
+      this.lastHover = null;
+      this.dwellSince = ctx.t;
+      this.dwellFired = false;
+      this.primarySide = primary?.side ?? null;
+    }
 
     // ---------------------------------------------------------------- scaling
     if (this.state === 'SCALING') {
@@ -144,7 +186,7 @@ export class GestureEngine {
           intents.push({ type: 'scale', factor: this.scaleSmoothed, delta });
         }
       }
-    } else if (bothPinching && right && left && ctx.scaleEnabled) {
+    } else if (bothPinching && right && left && freshPair && ctx.scaleEnabled && ctx.t >= this.cooldownUntil) {
       // Two pinches always mean scale. A click candidate left over from the right hand's pinch
       // (it landed on a button a frame earlier) used to veto this branch, which is why the scale
       // gesture often refused to start; the candidate is simply dropped instead.
@@ -168,7 +210,7 @@ export class GestureEngine {
       if (this.state !== 'COOLDOWN') this.state = 'IDLE';
     }
 
-    if (this.state !== 'SCALING' && primary) {
+    if (this.state !== 'SCALING' && primary && !primary.held) {
       if (primary.lost) {
         // A frame held during the tracker's loss window is not a deliberate release. Never turn
         // a dropped hand into a selection or an unselection.
@@ -293,7 +335,7 @@ export class GestureEngine {
     }
 
     // ------------------------------------------------------------- left rotate
-    if (this.state !== 'SCALING' && !primaryIsLeft && left && !left.lost) {
+    if (this.state !== 'SCALING' && !primaryIsLeft && left && !left.lost && !left.held) {
       if (left.pinchStart && ctx.t >= this.cooldownUntil && ctx.rotateEnabled) {
         this.beginRotate(left);
       }
@@ -315,7 +357,7 @@ export class GestureEngine {
     }
 
     // ------------------------------------------------------- rotate (left-only)
-    if (primaryIsLeft && primary && !primary.lost) {
+    if (primaryIsLeft && primary && !primary.lost && !primary.held) {
       if (primary.pinching && this.state === 'ROTATING' && this.lastPalm) {
         const step = this.rotateStep(primary.palm);
         intents.push({
@@ -329,7 +371,7 @@ export class GestureEngine {
     }
 
     // --------------------------------------------------------------- hover/dwell
-    if (!primary?.pinching && !this.clickCandidate) {
+    if (!primary?.held && !primary?.pinching && !this.clickCandidate) {
       const hover = ctx.uiHover ?? ctx.sceneHover ?? null;
       const kind: 'ui' | 'scene' = ctx.uiHover ? 'ui' : 'scene';
       if (hover !== this.lastHover || kind !== this.lastHoverKind) {
@@ -339,7 +381,7 @@ export class GestureEngine {
         this.dwellSince = ctx.t;
         this.dwellFired = false;
       }
-      if (ctx.dwellEnabled && ctx.uiHover) {
+      if (ctx.dwellEnabled && ctx.uiHover && primary && !primary.lost) {
         if (ctx.t - this.dwellSince >= this.cfg.dwellMs && !this.dwellFired) {
           intents.push({ type: 'click', id: ctx.uiHover });
           this.dwellFired = true;
@@ -365,7 +407,7 @@ export class GestureEngine {
     intents.push({ type: 'state', state: this.state, hint: GESTURE_HINTS[this.state] });
 
     const dwellProgress =
-      ctx.dwellEnabled && ctx.uiHover && !primary?.pinching
+      ctx.dwellEnabled && ctx.uiHover && primary && !primary.pinching && !primary.lost
         ? Math.min(1, Math.max(0, (ctx.t - this.dwellSince) / this.cfg.dwellMs))
         : 0;
 

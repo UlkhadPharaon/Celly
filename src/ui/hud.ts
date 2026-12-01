@@ -1,4 +1,4 @@
-import type { GestureState, Language, TrackingQuality } from '../types';
+import type { GestureState, Language, TrackingQuality, TrackingStatus } from '../types';
 import { el, escapeHtml } from './dom';
 
 export interface HudState {
@@ -12,6 +12,7 @@ export interface HudState {
   quality: TrackingQuality;
   /** True when the camera and model are live (distinguishes "no hands" from "no signal"). */
   tracking: boolean;
+  trackingStatus?: TrackingStatus;
   trackerFps: number;
   renderFps: number;
   mirrorX: boolean;
@@ -56,7 +57,8 @@ export const COPY = {
     infer: 'Infer',
     queue: 'Queue',
     raw: 'Raw',
-    privacy: 'On-device only'
+    privacy: 'On-device only',
+    guide: { idle: 'Mouse and touch are ready. Enable the camera for hand control.', loading: 'Starting hand tracking on this device…', error: 'Hand tracking unavailable. Retry the camera, or use mouse and touch.', waiting: 'Show an open hand in the camera view.', ready: 'Aim with your index finger. Pinch to select; pinch with both hands to zoom.' }
   },
   fr: {
     tracking: 'Suivi',
@@ -79,7 +81,8 @@ export const COPY = {
     infer: 'Inférence',
     queue: 'File',
     raw: 'Brut',
-    privacy: 'Traitement local'
+    privacy: 'Traitement local',
+    guide: { idle: 'Souris et tactile disponibles. Activez la caméra pour les gestes.', loading: 'Démarrage du suivi sur cet appareil…', error: 'Suivi indisponible. Relancez la caméra ou utilisez la souris ou le tactile.', waiting: 'Présentez une main ouverte face à la caméra.', ready: 'Visez avec l’index. Pincez pour sélectionner, ou pincez des deux mains pour zoomer.' }
   }
 };
 
@@ -102,6 +105,7 @@ export class Hud {
   private copy = COPY.en;
   private language: Language;
   private lastHands = -1;
+  private guide: keyof typeof COPY.en.guide = 'idle';
   onAction: ((action: 'overlay' | 'selection-test') => void) | null = null;
 
   constructor(language: Language = 'en') {
@@ -123,6 +127,7 @@ export class Hud {
         <span class="hand-chip" data-side="right">R</span>
         <span class="hud-hands-label">—</span>
       </div>
+      <p class="hud-guide" role="status">${escapeHtml(this.copy.guide.idle)}</p>
       <div class="hud-pinch">
         <span class="hud-key">${escapeHtml(this.copy.pinch)}</span>
         <div class="pinch-line"><span class="mini-tag">L</span><div class="bar"><i></i></div><b>0.00</b></div>
@@ -206,10 +211,19 @@ export class Hud {
     set('.dbg-tracker', this.copy.tracker);
     set('.dbg-render', this.copy.render);
     set('.hud-foot span', this.copy.privacy);
+    set('.hud-guide', this.copy.guide[this.guide]);
     this.updateHandsLabel(this.lastHands);
   }
 
   update(state: HudState): void {
+    const guide = state.trackingStatus === 'error' ? 'error'
+      : state.trackingStatus === 'initializing' ? 'loading'
+      : !state.tracking ? 'idle' : state.hands ? 'ready' : 'waiting';
+    if (guide !== this.guide) {
+      this.guide = guide;
+      const status = this.root.querySelector('.hud-guide');
+      if (status) status.textContent = this.copy.guide[guide];
+    }
     const q = state.quality;
     this.qualityDot.dataset.level = q.level;
     this.qualityLabel.textContent =

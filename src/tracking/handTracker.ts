@@ -13,17 +13,12 @@ export function resolveAssetPath(relative: string): string {
   return new URL(relative, base).href;
 }
 
-/** Pinned CDN fallback, used only when the local wasm folder cannot be loaded. */
-const CDN_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm';
-/**
- * The model is always the local copy: it is the larger download and must be available offline
- * even when the wasm runtime had to come from the CDN.
- */
 const MODEL = resolveAssetPath('models/hand_landmarker.task');
 /** Hand-model init inside the worker: 20 MB of wasm + model, local disk, but allow for cold cache. */
 const WORKER_INIT_TIMEOUT_MS = 45_000;
 /** Completed detections kept for the render loop. Bounded: a stalled frame must not build a queue. */
 const MAX_RESULTS = 4;
+const INFERENCE_TIMEOUT_MS = 4_000;
 
 /** `?tracker=cpu` / `?tracker=gpu` pin the delegate for the controlled A/B runs. */
 function delegateOverride(search = window.location.search): Array<'GPU' | 'CPU'> | undefined {
@@ -82,6 +77,7 @@ export class HandTracker {
   private attempt = 0;
   private requestTimer: number | null = null;
   private initTimer: number | null = null;
+  private inferenceTimer: number | null = null;
 
   constructor(private readonly cb: TrackerCallbacks = {}) {}
 
@@ -340,10 +336,7 @@ export class HandTracker {
   }
 
   private assetSources(): WorkerAssetSource[] {
-    return [
-      { wasmBase: resolveAssetPath('mediapipe-wasm'), modelPath: MODEL },
-      { wasmBase: CDN_WASM, modelPath: MODEL }
-    ];
+    return [{ wasmBase: resolveAssetPath('mediapipe-wasm'), modelPath: MODEL }];
   }
 
   /**
@@ -383,6 +376,17 @@ export class HandTracker {
         }
       };
 
+      let consecutiveErrors = 0;
+      const fail = (detail: string): void => {
+        settle();
+        if (this.workerReady) {
+          this.disposeWorker();
+          this.setTracking('error', detail);
+        } else {
+          reject(new Error(detail));
+        }
+      };
+
       this.initTimer = window.setTimeout(() => {
         if (attempt === this.attempt) {
           reject(new Error('The tracking worker did not report ready in time.'));
@@ -390,7 +394,7 @@ export class HandTracker {
       }, WORKER_INIT_TIMEOUT_MS);
 
       worker.onmessage = (event: MessageEvent<TrackingWorkerResponse>): void => {
-        if (attempt !== this.attempt) return;
+        if (attempt !== this.attempt || this.worker !== worker) return;
         const message = event.data;
         switch (message.type) {
           case 'ready':
@@ -401,9 +405,11 @@ export class HandTracker {
             resolve();
             break;
           case 'result':
+            this.clearInferenceTimeout();
             // Keep a short bounded history instead of latest-wins: a pinch that starts and ends
             // while the render loop is stalled must still produce both edges.
             this.inFlight = false;
+            consecutiveErrors = 0;
             this.inferenceMs = message.inferenceMs;
             this.lastResultAt = performance.now();
             this.results.push(message.frame);
@@ -412,13 +418,13 @@ export class HandTracker {
             this.noteThroughput();
             break;
           case 'error':
+            this.clearInferenceTimeout();
             if (!message.fatal && message.id !== undefined) {
               // Per-frame failure (one corrupt frame, a pre-ready frame): drop it and keep going.
               this.inFlight = false;
-              return;
+              if (++consecutiveErrors < 3) return;
             }
-            settle();
-            reject(new Error(message.detail));
+            fail(message.detail);
             break;
           default:
             break;
@@ -426,9 +432,8 @@ export class HandTracker {
       };
 
       worker.onerror = (event): void => {
-        if (attempt !== this.attempt) return;
-        settle();
-        reject(new Error(event.message || 'The tracking worker crashed.'));
+        if (attempt !== this.attempt || this.worker !== worker) return;
+        fail(event.message || 'The tracking worker crashed.');
       };
 
       const request: TrackingWorkerRequest = {
@@ -484,19 +489,30 @@ export class HandTracker {
     this.capturing = true;
     createImageBitmap(video)
       .then((bitmap) => {
-        this.capturing = false;
-        if (!this.worker || !this.workerReady) {
+        if (this.worker !== worker || this.video !== video || !this.workerReady) {
           bitmap.close();
           return;
         }
+        this.capturing = false;
         this.inFlight = true;
         this.captures += 1;
         this.noteCapture();
         const request: TrackingWorkerRequest = { type: 'frame', id, bitmap, capturedAt };
-        this.worker.postMessage(request, [bitmap]);
+        try {
+          worker.postMessage(request, [bitmap]);
+        } catch {
+          bitmap.close();
+          this.inFlight = false;
+          return;
+        }
+        this.inferenceTimer = window.setTimeout(() => {
+          if (this.worker !== worker || !this.inFlight) return;
+          this.disposeWorker();
+          this.setTracking('error', 'The hand tracker stopped responding. Retry the camera to reconnect.');
+        }, INFERENCE_TIMEOUT_MS);
       })
       .catch(() => {
-        this.capturing = false;
+        if (this.worker === worker && this.video === video) this.capturing = false;
       });
   }
 
@@ -555,7 +571,13 @@ export class HandTracker {
     video.remove();
   }
 
+  private clearInferenceTimeout(): void {
+    if (this.inferenceTimer !== null) window.clearTimeout(this.inferenceTimer);
+    this.inferenceTimer = null;
+  }
+
   private disposeWorker(): void {
+    this.clearInferenceTimeout();
     const worker = this.worker;
     this.worker = null;
     this.workerReady = false;

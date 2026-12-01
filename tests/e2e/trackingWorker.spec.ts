@@ -41,10 +41,12 @@ interface TrackingSnapshot {
 async function enterWithCamera(page: Page): Promise<void> {
   await page.goto('/');
   await page.waitForFunction(() => !!window.__celly);
+  await page.locator('[data-celly="choose"][data-mode="hands"]').click();
   // The onboarding step that asks for the camera auto-grants on the fake UI.
-  await page.click('[data-celly="enable"]', { timeout: 20_000 }).catch(() => undefined);
-  await page.click('[data-celly="next"]', { timeout: 20_000 }).catch(() => undefined);
-  await page.click('[data-celly="enter"]', { timeout: 20_000 }).catch(() => undefined);
+  await page.locator('[data-celly="enable"]').click();
+  await page.locator('[data-celly="next"]').click();
+  await page.locator('[data-celly="enter"]').click();
+  await page.locator('[data-tour="skip"]').click();
   await expect(page.locator('.page-lab')).toBeVisible();
 }
 

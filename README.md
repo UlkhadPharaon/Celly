@@ -103,27 +103,26 @@ npm run dev          # http://localhost:5173
 Requirements: **Node 24+**, a browser with **WebGL2** and **WASM**, and a webcam for gesture mode.
 Chrome or Edge give the most predictable MediaPipe performance; Safari 17+ also works.
 
-`npm install` runs `scripts/fetch-assets.mjs`, which
-
-1. copies the MediaPipe WASM runtime out of the pinned npm package into `public/mediapipe-wasm/`,
-2. downloads `public/models/hand_landmarker.task` (7.8 MB) once if it is missing, and
-3. removes any stale `public/hands_*.glb` left by an older checkout.
-
-Everything is served locally after that — no CDN, no per-frame network calls. The hands are drawn from
-MediaPipe landmarks at runtime, so there are no hand meshes or hand textures to download.
+`npm install` and `npm run build` stage the WASM runtime from the installed MediaPipe dependency.
+`public/models/hand_landmarker.task` is checked in; the build fails if the model or runtime files are
+missing. The holographic hands deform from the tracked landmarks without a separate mesh download.
 
 > **No camera?** Choose **Continue with mouse** on the welcome card. Every gesture has a pointer
 > equivalent (click = pinch, drag = rotate, wheel = scale), so the app is fully usable without one.
 
-### Production build
+### Run locally, fully offline
 
 ```bash
 npm run build        # type-check + Vite build -> dist/
-npm run preview      # serve dist/ locally
+npm run start:offline # http://127.0.0.1:4173/
 ```
 
-The build is static. Serve `dist/` behind HTTPS (or `localhost`) — browsers only grant camera access
-in a secure context.
+On Windows, double-click **Launch Celly Offline.cmd** instead of running the last command.
+To move the built app to another computer, keep `dist/`, `scripts/serve-local.mjs`, and the launcher
+in the same relative layout. The target needs Node.js 24 and a compatible browser, but not `npm install`,
+a warmed browser cache, or an internet connection. Allow camera access when prompted. Opening
+`dist/index.html` directly is not supported: the loopback server supplies the headers the camera
+and tracking worker require. Optional links to GitHub and Medium still require internet access.
 
 ### Deploy to Cloudflare Pages (live host)
 
@@ -318,13 +317,11 @@ with the gesture button registry.
   **dedicated worker** (`src/tracking/trackingWorker.ts`) so inference never blocks the render loop.
   The camera is captured on its own clock and the worker reports detections as they complete; the
   main thread only consumes finished results. There is no server round-trip.
-- **Assets:** WASM and the `.task` model are served from `public/` — the app is offline-capable
-  after its first load and never sends a frame anywhere.
-- **Thresholds:** hand detection 0.55, presence 0.45, tracking 0.35. Detection is the strict gate
-  (it is where false positives come from); tracking is deliberately permissive, because at 0.5 a
-  hand that was already being tracked was dropped for a single weaker frame, which read as the
-  skeleton flashing. A hand is only declared lost after **550 ms** without a detection, long enough
-  to bridge a slow re-detection after a pinch without leaving a ghost behind.
+- **Assets:** WASM and the `.task` model ship with the production build. Even the first local launch
+  can use the camera offline, and the worker never sends a frame off the device.
+- **Dropouts:** after **300 ms** without an observation, the app cancels unfinished gestures without
+  synthesizing clicks. The last pose can stay visible for up to **850 ms** to avoid flashing.
+  After tracking is interrupted, open your hand before pinching again.
 - **Landmarks:** 21 per hand in normalized image space plus metric **world** landmarks. MediaPipe's
   world axes are image-aligned (y down, z negative toward the camera); Celly converts once in
   `handTracker.detect()` to a y-up, +z-toward-viewer frame.

@@ -3,80 +3,17 @@ import type { HandSide, Vec3 } from '../types';
 import { clamp, damp } from '../core/math';
 import { glowTexture } from './textures';
 import { createPalmBasis, palmBasisInto } from './handMath';
+import { FingerSurface, hologramMaterial } from './handSurface';
 
-/**
- * Finger phalanx segments: [jointA, jointB, baseRadius, tipRadius].
- * Radii are in metres at reference hand scale; scaled dynamically with the live palm span.
- */
-const PHALANX_SEGMENTS: ReadonlyArray<readonly [number, number, number, number]> = [
-  // Thumb (CMC -> MCP -> IP -> TIP)
-  [1, 2, 0.0155, 0.0135],
-  [2, 3, 0.0130, 0.0112],
-  [3, 4, 0.0108, 0.0088],
-  // Index (MCP -> PIP -> DIP -> TIP)
-  [5, 6, 0.0118, 0.0102],
-  [6, 7, 0.0098, 0.0085],
-  [7, 8, 0.0082, 0.0068],
-  // Middle
-  [9, 10, 0.0122, 0.0105],
-  [10, 11, 0.0102, 0.0088],
-  [11, 12, 0.0085, 0.0070],
-  // Ring
-  [13, 14, 0.0112, 0.0096],
-  [14, 15, 0.0094, 0.0080],
-  [15, 16, 0.0078, 0.0065],
-  // Pinky
-  [17, 18, 0.0098, 0.0084],
-  [18, 19, 0.0080, 0.0068],
-  [19, 20, 0.0066, 0.0055],
-  // Thenar web & wrist-thumb bridge
-  [0, 1, 0.0185, 0.0160]
-];
+const FINGERS = [[1, 0.017], [5, 0.013], [9, 0.0135], [13, 0.0125], [17, 0.011]] as const;
 
 const FINGERTIP_INDICES = [4, 8, 12, 16, 20] as const;
 const FINGERTIP_PREV = [3, 7, 11, 15, 19] as const;
 const FINGERTIP_RADII = [0.0088, 0.0072, 0.0074, 0.0068, 0.0058] as const;
 
-const JOINT_RADII: ReadonlyArray<number> = [
-  0.022, // 0 wrist
-  0.016, 0.0135, 0.0112, 0.0090, // 1..4 thumb
-  0.0125, 0.0104, 0.0086, 0.0070, // 5..8 index
-  0.0128, 0.0106, 0.0088, 0.0072, // 9..12 middle
-  0.0118, 0.0098, 0.0082, 0.0067, // 13..16 ring
-  0.0104, 0.0085, 0.0070, 0.0057 // 17..20 pinky
-];
-
 const UP = new THREE.Vector3(0, 1, 0);
-const GLOW_COLOR = new THREE.Color('#ff9f45');
-
-const SKIN_BASE: Record<HandSide, string> = {
-  left: '#e3b49b',
-  right: '#e6b8a0'
-};
-const SKIN_SHEEN: Record<HandSide, string> = {
-  left: '#9bf6df',
-  right: '#ffe3a3'
-};
-
-/**
- * Create a unit-height (y in [-0.5, 0.5]) anatomically tapered phalanx lathe geometry.
- * Slightly wider at the proximal base and distal condyle with a gentle waist in the middle.
- */
-function createPhalanxGeometry(): THREE.BufferGeometry {
-  const pts: THREE.Vector2[] = [];
-  const steps = 10;
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps; // 0 = base (a), 1 = tip (b)
-    const y = t - 0.5;
-    // Slight hourglass/condyle profile: 1.0 at base, 0.88 mid, 0.94 near tip, tapering slightly
-    const waist = 1 - 0.1 * Math.sin(t * Math.PI);
-    const taper = 1 - 0.14 * t;
-    pts.push(new THREE.Vector2(waist * taper, y));
-  }
-  const geo = new THREE.LatheGeometry(pts, 14);
-  geo.computeVertexNormals();
-  return geo;
-}
+const GLOW_COLOR = new THREE.Color('#69ecff');
+const PALM_RING = [0, 1, 5, 9, 13, 17] as const;
 
 /**
  * Dynamic sculpted palm mesh built from 6 dorsal + 6 palmar + 2 center-arch vertices
@@ -117,7 +54,9 @@ function createPalmMesh(material: THREE.Material): {
     5, 11, 6, 5, 6, 0
   ];
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
+  const uv = [0.5, 0, 0, 0.38, 0.13, 0.78, 0.43, 1, 0.7, 0.9, 1, 0.67];
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute([...uv, ...uv, 0.5, 0.57, 0.5, 0.57], 2));
   geo.setIndex(indices);
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
@@ -136,17 +75,14 @@ export class RealHand {
   readonly container = new THREE.Group();
   readonly side: HandSide;
 
-  private readonly material: THREE.MeshPhysicalMaterial;
-  private readonly nailMaterial: THREE.MeshPhysicalMaterial;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly nailMaterial: THREE.MeshBasicMaterial;
   private readonly glowMaterial: THREE.SpriteMaterial;
   private readonly glowMap: THREE.Texture;
   private readonly glow: THREE.Sprite;
 
-  private readonly jointGeo: THREE.BufferGeometry;
-  private readonly phalanxGeo: THREE.BufferGeometry;
   private readonly nailGeo: THREE.BufferGeometry;
-  private readonly joints: THREE.Mesh[] = [];
-  private readonly segments: Array<{ mesh: THREE.Mesh; a: number; b: number; ra: number }> = [];
+  private readonly fingers: FingerSurface[];
   private readonly nails: THREE.Mesh[] = [];
   private readonly palm: { mesh: THREE.Mesh; positions: Float32Array; geo: THREE.BufferGeometry };
 
@@ -155,7 +91,6 @@ export class RealHand {
   private readonly livePalm = createPalmBasis();
   private readonly pinchPos = new THREE.Vector3();
   private readonly segDir = new THREE.Vector3();
-  private readonly segQuat = new THREE.Quaternion();
   private readonly palmNormal = new THREE.Vector3();
   private readonly palmCenter = new THREE.Vector3();
   private readonly nailMatrix = new THREE.Matrix4();
@@ -173,52 +108,10 @@ export class RealHand {
     this.side = side;
     this.container.name = `hand-real-${side}`;
 
-    this.material = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(SKIN_BASE[side]),
-      roughness: 0.45,
-      metalness: 0.02,
-      clearcoat: 0.14,
-      clearcoatRoughness: 0.45,
-      sheen: 0.45,
-      sheenRoughness: 0.52,
-      sheenColor: new THREE.Color(SKIN_SHEEN[side]),
-      emissive: new THREE.Color('#1a0e0a'),
-      emissiveIntensity: 0.1,
-      transparent: true,
-      opacity: 0.94,
-      depthTest: true,
-      depthWrite: true
-    });
-
-    this.nailMaterial = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color('#f5dfd4'),
-      roughness: 0.22,
-      metalness: 0.04,
-      clearcoat: 0.55,
-      clearcoatRoughness: 0.2,
-      transparent: true,
-      opacity: 0.96,
-      depthTest: true,
-      depthWrite: true
-    });
-
-    this.jointGeo = new THREE.SphereGeometry(1, 14, 10);
-    for (let i = 0; i < 21; i++) {
-      const m = new THREE.Mesh(this.jointGeo, this.material);
-      m.renderOrder = 5;
-      m.frustumCulled = false;
-      this.joints.push(m);
-      this.container.add(m);
-    }
-
-    this.phalanxGeo = createPhalanxGeometry();
-    for (const [a, b, ra] of PHALANX_SEGMENTS) {
-      const m = new THREE.Mesh(this.phalanxGeo, this.material);
-      m.renderOrder = 5;
-      m.frustumCulled = false;
-      this.segments.push({ mesh: m, a, b, ra });
-      this.container.add(m);
-    }
+    this.material = hologramMaterial(side === 'right' ? '#55d8ff' : '#91aaff');
+    this.nailMaterial = new THREE.MeshBasicMaterial({ color: '#b8ecff', transparent: true });
+    this.fingers = FINGERS.map(([base, radius]) => new FingerSurface(this.material, base, radius));
+    for (const finger of this.fingers) this.container.add(finger.mesh);
 
     this.nailGeo = new THREE.SphereGeometry(1, 10, 8);
     this.nailGeo.scale(0.85, 1.15, 0.28);
@@ -312,60 +205,37 @@ export class RealHand {
     this.lastApplyMs = now;
     this.hasPose = true;
 
-    const alpha = isFresh ? 1 : 1 - Math.exp(-42 * Math.max(0, Math.min(0.1, dt)));
+    // Reuse the already-filtered input pose. A second filter would detach the mesh from the cursor.
+    let poseChanged = isFresh;
     for (let i = 0; i < 21; i++) {
-      if (isFresh) this.smoothedPoints[i].copy(points[i]);
-      else this.smoothedPoints[i].lerp(points[i], alpha);
+      const destination = this.smoothedPoints[i];
+      poseChanged ||= !destination.equals(points[i]);
+      destination.copy(points[i]);
     }
+    if (pinchPoint) this.pinchPos.set(pinchPoint.x, pinchPoint.y, pinchPoint.z);
 
     const pts = this.smoothedPoints;
-    const targetOpacity = clamp(0.45 + confidence * 0.5, 0.4, 0.95);
+    const targetOpacity = confidence > 0 ? 0.88 : 0.48;
     this.opacity = isFresh ? targetOpacity : damp(this.opacity, targetOpacity, 14, dt);
-    this.material.opacity = this.opacity;
-    this.nailMaterial.opacity = Math.min(1, this.opacity + 0.04);
+    this.material.uniforms.opacity.value = this.opacity;
+    this.nailMaterial.opacity = this.opacity * 0.66;
 
     const pinchGoal = this.feedbackVisible && this.pinchActive ? 1 : 0;
     this.pinchStrength = damp(this.pinchStrength, pinchGoal, 18, dt);
-    this.material.emissiveIntensity = 0.1 + this.pinchStrength * 0.35;
+    this.material.uniforms.pulse.value = this.pinchStrength;
 
     // Metric scale factor from wrist (0) -> middle MCP (9) in world space at HAND_DISTANCE.
     const palmLen = Math.max(0.04, pts[0].distanceTo(pts[9]));
     const rScale = clamp(palmLen / 0.44, 0.42, 1.05);
 
-    // 1) Update 21 sculpted joint spheres
-    for (let i = 0; i < 21; i++) {
-      const m = this.joints[i];
-      m.position.copy(pts[i]);
-      m.scale.setScalar(JOINT_RADII[i] * rScale);
+    if (poseChanged) {
+      this.updatePalm(pts, rScale);
+      for (const finger of this.fingers) finger.update(pts, this.livePalm.y, rScale);
+      this.updateNails(pts, rScale);
     }
-
-    // 2) Update 16 anatomically tapered phalanges
-    for (const seg of this.segments) {
-      const pa = pts[seg.a];
-      const pb = pts[seg.b];
-      const len = pa.distanceTo(pb);
-      if (len < 1e-5) {
-        seg.mesh.visible = false;
-        continue;
-      }
-      seg.mesh.visible = true;
-      seg.mesh.position.addVectors(pa, pb).multiplyScalar(0.5);
-      this.segDir.subVectors(pb, pa).normalize();
-      this.segQuat.setFromUnitVectors(UP, this.segDir);
-      seg.mesh.quaternion.copy(this.segQuat);
-      const r = seg.ra * rScale;
-      seg.mesh.scale.set(r, len, r);
-    }
-
-    // 3) Update sculpted deformable 3D palm
-    this.updatePalm(pts, rScale);
-
-    // 4) Update fingernails aligned to distal phalanx + palm dorsal normal
-    this.updateNails(pts, rScale);
 
     // 5) Pinch glow
     if (this.feedbackVisible && this.pinchStrength > 0.02 && pinchPoint) {
-      this.pinchPos.set(pinchPoint.x, pinchPoint.y, pinchPoint.z);
       this.glow.visible = true;
       this.glow.position.copy(this.pinchPos);
       this.glow.scale.setScalar(glowScale * (0.78 + this.pinchStrength * 0.45));
@@ -380,12 +250,11 @@ export class RealHand {
     // Ensure palmNormal points consistently toward the dorsal/palmar thickness axis
     this.palmNormal.copy(this.livePalm.y);
     const halfThick = 0.0155 * rScale;
-    const ring = [0, 1, 5, 9, 13, 17];
     const pos = this.palm.positions;
 
     this.palmCenter.set(0, 0, 0);
     for (let i = 0; i < 6; i++) {
-      const p = pts[ring[i]];
+      const p = pts[PALM_RING[i]];
       this.palmCenter.add(p);
       // Slight thickness taper at knuckles vs wrist
       const t = i === 0 ? halfThick * 1.18 : i === 1 ? halfThick * 1.08 : halfThick * 0.85;
@@ -451,8 +320,7 @@ export class RealHand {
   }
 
   dispose(): void {
-    this.jointGeo.dispose();
-    this.phalanxGeo.dispose();
+    for (const finger of this.fingers) finger.dispose();
     this.nailGeo.dispose();
     this.palm.geo.dispose();
     this.material.dispose();

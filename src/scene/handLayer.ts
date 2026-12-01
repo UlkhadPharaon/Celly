@@ -130,7 +130,7 @@ export class HandLayer {
 
       hand.setFeedbackVisible(settings.showFeedback);
       hand.setPinchGlow(frame.pinching);
-      hand.apply(WORLD_POINTS, pinchWorld ? { x: PINCH.x, y: PINCH.y, z: PINCH.z } : null, dt, frame.confidence, glowScale);
+      hand.apply(WORLD_POINTS, pinchWorld, dt, frame.held === 'stale' ? 0 : 1, glowScale);
     }
   }
 

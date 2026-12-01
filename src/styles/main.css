@@ -11,33 +11,34 @@
   --ink-soft: #9fb6cd;
   --ink-dim: #64809b;
 
-  --cyan: #4fd8ff;
+  --cyan: #6dd5ff;
   --cyan-deep: #1f86b8;
-  --violet: #8b6cff;
+  --violet: #a27bff;
   --amber: #ffd166;
   --rose: #fb7185;
   --green: #4ade80;
 
-  --glass: rgba(9, 18, 32, 0.62);
-  --glass-2: rgba(12, 24, 40, 0.78);
-  --glass-hi: rgba(24, 46, 72, 0.7);
-  --line: rgba(122, 196, 255, 0.16);
-  --line-strong: rgba(122, 196, 255, 0.34);
+  --glass: rgba(9, 18, 32, 0.72);
+  --glass-2: rgba(12, 24, 40, 0.82);
+  --glass-hi: rgba(24, 46, 72, 0.78);
+  --line: rgba(122, 196, 255, 0.28);
+  --line-strong: rgba(122, 196, 255, 0.44);
 
-  --radius: 16px;
-  --radius-sm: 10px;
-  --radius-lg: 24px;
+  --radius: 14px;
+  --radius-sm: 8px;
+  --radius-lg: 28px;
 
-  --shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
-  --shadow-soft: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+  --shadow-soft: 0 12px 36px rgba(0, 0, 0, 0.35);
 
   /* Touch layout: collapsed bottom-sheet height, topbar offset and device safe areas. */
-  --topbar-h: 72px;
-  --sheet-peek: 84px;
+  --topbar-h: 68px;
+  --sheet-peek: 80px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
+
 
   --font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
   --font-body: 'Inter', 'Space Grotesk', system-ui, -apple-system, sans-serif;
@@ -178,8 +179,8 @@ svg.icon {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
 }
 
 /* ------------------------------------------------------------------------ topbar ---- */
@@ -193,7 +194,7 @@ svg.icon {
   align-items: center;
   justify-content: space-between;
   gap: 18px;
-  padding: 16px 22px;
+  padding: 16px 18px;
   pointer-events: none;
 }
 
@@ -1991,6 +1992,20 @@ svg.icon {
   white-space: nowrap;
   opacity: 0;
   visibility: hidden;
+
+.hud-guide {
+  margin: 8px 0;
+  color: var(--ink-soft);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+@media (prefers-reduced-transparency: reduce), (max-width: 640px) {
+  .glass {
+    backdrop-filter: none;
+    background: var(--glass-2);
+  }
+}
   transition: opacity 0.24s var(--ease);
 }
 
