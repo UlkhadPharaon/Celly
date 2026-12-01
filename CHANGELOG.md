@@ -3,6 +3,15 @@
 All notable changes to Celly. The format follows [Keep a Changelog](https://keepachangelog.com/),
 and the project uses `MAJOR.MINOR.PATCH` with a `v0.2` product label.
 
+## Offline hand-tracking upgrade
+
+- **Offline Windows launch:** the production build ships the model, WASM and fonts. Double-click
+  `Launch Celly Offline.cmd` to start the loopback server with an installed Node.js 24 runtime.
+- **Holographic hands:** continuous finger surfaces deform from the same landmarks as the pointer.
+  The tracking HUD displays localized guidance and recovery states.
+- Tracking interruptions cancel unfinished gestures without synthesizing clicks. Worker errors
+  and stalled inference surface a retry instead of leaving tracking silently busy.
+
 ## [Unreleased] — study build
 
 The research instrument: three selectable learning conditions, a mandatory end-of-session quiz and

@@ -96,6 +96,8 @@ export class CellyApp {
   private lastTickMs = 0;
   /** Capture time of the previous detection, used to pace the landmark filters. */
   private lastDetectionMs = 0;
+  private lastDetectionSeenAt = 0;
+  private inputValidFrom = 0;
   /** Hands MediaPipe reported on the newest result, before any filtering. */
   private lastRawHands = 0;
   /** Capture → processed ages of the newest results, for the p50/p95 latency report. */
@@ -189,6 +191,7 @@ export class CellyApp {
         }
       },
       onTracking: (status, detail) => {
+        if (status === 'initializing' || status === 'error') this.resetTrackingInput();
         if (status === 'error' && !this.shell.onboarding.isOpen) {
           this.shell.toast(this.t('trackingFailed'), 'warn');
         }
@@ -394,14 +397,15 @@ export class CellyApp {
         break;
       case 'mirrorX':
         this.settings.mirrorX = value;
+        this.resetTrackingInput();
         break;
       case 'mirrorY':
         this.settings.mirrorY = value;
+        this.resetTrackingInput();
         break;
       case 'swap':
         this.settings.handsSwap = value;
-        this.fp.resetHandSides();
-        this.hands.resetCalibration();
+        this.resetTrackingInput();
         break;
       case 'dwell':
         this.settings.dwellClick = value;
@@ -686,6 +690,7 @@ export class CellyApp {
 
     document.addEventListener('visibilitychange', () => {
       if (this.disposed) return;
+      this.resetTrackingInput();
       if (document.hidden) {
         cancelAnimationFrame(this.raf);
       } else if (this.mode !== 'text') {
@@ -707,6 +712,16 @@ export class CellyApp {
   }
 
   // ------------------------------------------------------------------- tracking
+
+  private resetTrackingInput(): void {
+    this.inputValidFrom = performance.now();
+    this.lastDetectionMs = 0;
+    this.lastDetectionSeenAt = 0;
+    this.fp.resetTracking();
+    this.hands.resetCalibration();
+    this.cursorMotion.reset();
+    this.shell.registry.setDwell(null, 0);
+  }
 
   /**
    * Smoother timestep for the landmark filters. Detections now arrive asynchronously from the
@@ -739,21 +754,27 @@ export class CellyApp {
     // rather than produced here. Every completed result is stepped, oldest first: with capture
     // on its own clock a slow render tick can find two results waiting, and the pinch start and
     // release of that window must both reach the gesture engine.
-    const results = this.tracker.drain();
+    const results = this.tracker.drain().filter(
+      (raw) => raw.tMs >= this.inputValidFrom && this.lastTickMs - raw.tMs < 450
+    );
     const viewport = { width: window.innerWidth, height: window.innerHeight };
     if (results.length === 0) {
       // No new detection: still age the hand-loss tolerance out and let the gesture engine retire
       // cursors, hints and hover when the hands leave the frame.
       this.lastRawHands = 0;
-      this.fp.buildFrames(null, 1 / 60, this.lastTickMs, viewport);
-      this.stepFrame();
+      const clock = this.lastDetectionSeenAt
+        ? this.lastDetectionMs + Math.max(0, this.lastTickMs - this.lastDetectionSeenAt)
+        : this.lastTickMs;
+      this.fp.buildFrames(null, 1 / 60, clock, viewport);
+      this.stepFrame(clock);
       return;
     }
     for (const raw of results) {
       this.lastRawHands = raw.hands.length;
       this.noteFrameAge(performance.now() - raw.tMs);
+      this.lastDetectionSeenAt = this.lastTickMs;
       this.fp.buildFrames(raw, this.detectionDt(raw), raw.tMs, viewport);
-      this.stepFrame();
+      this.stepFrame(raw.tMs);
     }
   }
 
@@ -769,15 +790,13 @@ export class CellyApp {
   }
 
   /** Hover, gesture and dwell for the frames `buildFrames` just produced. */
-  private stepFrame(): void {
+  private stepFrame(t: number): void {
     this.fp.updateHover();
-    this.dispatch(this.fp.stepGestures(this.lastTickMs));
+    this.dispatch(this.fp.stepGestures(t));
     this.fp.clearFinishedAimLocks();
 
-    if (this.fp.gestureFrame && !this.settings.dwellClick) this.shell.registry.setDwell(null, 0);
-    else if (this.fp.gestureFrame?.dwellProgress) {
-      this.shell.registry.setDwell(this.fp.uiHover, this.fp.gestureFrame.dwellProgress);
-    }
+    const dwell = this.fp.gestureFrame?.dwellProgress ?? 0;
+    this.shell.registry.setDwell(dwell > 0 ? this.fp.uiHover : null, dwell);
   }
 
   private dispatch(intents: Intent[]): void {
@@ -803,11 +822,12 @@ export class CellyApp {
   private updateHud(now: number): void {
     if (now - this.lastHudAt < HUD_INTERVAL_MS) return;
     this.lastHudAt = now;
+    const live = this.fp.frames.filter((f) => f.present && f.held !== 'stale');
     const primary = primaryHand(this.fp.frames);
     const jitter = primary ? motionEnergy(this.previousJitter, primary.landmarks) : 0;
     if (primary) this.previousJitter = primary.landmarks.map((p) => ({ ...p }));
     this.quality = scoreQuality({
-      hands: this.fp.frames.filter((f) => f.present).length,
+      hands: live.length,
       scores: this.fp.handScores,
       jitter,
       trackerFps: this.tracker.trackerFps,
@@ -817,15 +837,16 @@ export class CellyApp {
     const left = this.fp.frames.find((f) => f.side === 'left');
     const right = this.fp.frames.find((f) => f.side === 'right');
     this.shell.updateHud({
-      hands: this.fp.frames.filter((f) => f.present).length,
-      sides: this.fp.frames.map((f) => f.side),
+      hands: live.length,
+      sides: live.map((f) => f.side),
       pinchLeft: left?.pinchValue ?? 0,
       pinchRight: right?.pinchValue ?? 0,
       pinchingLeft: !!left?.pinching,
       pinchingRight: !!right?.pinching,
-      landmarks: this.fp.frames.filter((f) => f.present).length * 21,
+      landmarks: live.length * 21,
       quality: this.quality,
       tracking: this.tracker.ready,
+      trackingStatus: this.tracker.tracking,
       trackerFps: this.tracker.trackerFps,
       renderFps: this.renderFps,
       mirrorX: this.settings.mirrorX,
@@ -1383,7 +1404,8 @@ export class CellyApp {
 }
 
 function primaryHand(frames: HandFrame[]): HandFrame | null {
-  return frames.find((f) => f.present && f.side === 'right') ?? frames.find((f) => f.present) ?? null;
+  const active = (frame: HandFrame): boolean => frame.present && frame.held !== 'stale';
+  return frames.find((f) => active(f) && f.side === 'right') ?? frames.find(active) ?? null;
 }
 
 function isCameraError(status: string): boolean {

@@ -44,11 +44,12 @@ import { clamp, dist3 } from './math';
 const HAND_LOSS_MS = 850;
 
 /**
- * Minimum consecutive unseen frames before we actually begin the loss countdown. This prevents
- * a single dropped frame from starting the HAND_LOSS_MS clock — only a sustained absence triggers
- * it. At 30 fps, 3 consecutive misses ≈ 100 ms, which filters out single-frame detector hiccups.
+ * After this long without a new observation the drawn pose stops driving interaction: it keeps
+ * rendering (the hand never blinks out during a detector dropout) but it can no longer select,
+ * hover, rotate or scale. Measured on the capture clock (`tMs`), never on render ticks, so a slow
+ * first paint or a throttled background tab cannot manufacture a gap.
  */
-const MIN_LOSS_FRAMES = 3;
+export const HAND_INPUT_GAP_MS = 300;
 
 export interface Viewport {
   width: number;
@@ -109,9 +110,8 @@ export class FrameProcessor {
   private readonly worldFilters = new LandmarkFilterBank(2.5, 6);
   private readonly pinchStates = new Map<HandSide, PinchState>();
   private readonly lastFrames = new Map<HandSide, HandFrame>();
-  private readonly lastSeen = new Map<HandSide, number>();
-  private readonly missCounts = new Map<HandSide, number>();
-  private readonly lostSent = new Set<HandSide>();
+  /** Hands that must be seen OPEN again before they can pinch (set on every re-acquisition). */
+  private readonly needsOpen = new Set<HandSide>();
   private sticky: { id: string; at: number; x: number; y: number } | null = null;
 
   constructor(
@@ -131,10 +131,14 @@ export class FrameProcessor {
    * not: with no detection it ages the loss tolerance out so cursors and hover retire.
    */
   buildFrames(raw: RawFrame | null, dt: number, t: number, viewport: Viewport): HandFrame[] {
-    const detections = (raw?.hands ?? []).map((hand) => ({
+    // Do not feed invalid wrists into side matching or NaN world depth into a persistent filter.
+    const hands = (raw?.hands ?? []).filter(
+      (hand) => hand.landmarks.length === 21 && landmarksFinite(hand.landmarks)
+    );
+    const detections = hands.map((hand) => ({
       label: hand.handedness,
-      wrist: hand.landmarks[0] ?? { x: 0.5, y: 0.5, z: 0 },
-      score: hand.score
+      wrist: hand.landmarks[0],
+      score: Number.isFinite(hand.score) ? hand.score : 0
     }));
     const sides = this.sideResolver.resolve(detections, { handsSwap: this.settings.handsSwap }, t);
     const map = {
@@ -145,19 +149,17 @@ export class FrameProcessor {
     };
 
     const frames: HandFrame[] = [];
-    (raw?.hands ?? []).forEach((hand, i) => {
-      if (hand.landmarks.length !== 21) return;
-      // `hand.score` is MediaPipe's *handedness* (Left/Right) confidence, not a presence signal.
-      // Gating presence on it dropped a physically-present hand whenever the L/R classifier was
-      // momentarily unsure — the skeleton blinked out and back several times a second. Presence is
-      // already gated upstream by the detector's minHandDetection/Presence/Tracking confidences, so
-      // here we only reject a non-finite score (which would poison the filters and the HUD).
-      if (!Number.isFinite(hand.score)) return;
-      if (!landmarksFinite(hand.landmarks)) return;
+    hands.forEach((hand, i) => {
       const side = sides[i] ?? 'right';
+      const last = this.lastFrames.get(side);
+      if (last && t - last.tMs >= HAND_INPUT_GAP_MS && !this.needsOpen.has(side)) {
+        this.disarm(side);
+        // A slow render tick may never have stepped the stale pose before this detection.
+        this.engine.cancelHand(side, t);
+      }
       const rawNorm = hand.landmarks;
       const norm = this.normFilters.filter(`n:${side}`, rawNorm, dt);
-      const hasWorld = hand.worldLandmarks.length === 21;
+      const hasWorld = hand.worldLandmarks.length === 21 && landmarksFinite(hand.worldLandmarks);
       // MediaPipe world is image-aligned. The skeleton is drawn in display space, so apply the
       // same mirror the pointer mapping applies, once, at the frame boundary.
       const mirrorWorld = (points: Vec3[]): Vec3[] =>
@@ -167,6 +169,8 @@ export class FrameProcessor {
           z: p.z
         }));
       const rawWorld = hasWorld ? mirrorWorld(hand.worldLandmarks) : [];
+      // A stale world filter would keep lerping an old metric pose into the fallback image space.
+      if (!hasWorld) this.worldFilters.reset(`w:${side}`);
       const world = hasWorld
         ? mirrorWorld(this.worldFilters.filter(`w:${side}`, hand.worldLandmarks, dt))
         : norm.map((p) => ({ ...p }));
@@ -178,7 +182,11 @@ export class FrameProcessor {
       const previous = this.pinchStates.get(side) ?? initialPinch();
       // No fist gate and no frame-margin gate: a natural pinch brings the other fingers in and
       // often sits near the edge of frame. Both gates used to turn a held pinch into a release.
-      const update = updatePinch(previous, value, { fist: false, valid: true, tMs: t }, DEFAULT_PINCH);
+      // A disarmed hand is `valid: false`: a still-closed re-detection cannot start a pinch, it
+      // can only end the disarmed state. An open re-detection re-arms it immediately.
+      const armed = !this.needsOpen.has(side);
+      if (!armed && value < DEFAULT_PINCH.exit) this.needsOpen.delete(side);
+      const update = updatePinch(previous, value, { fist: false, valid: armed, tMs: t }, DEFAULT_PINCH);
       this.pinchStates.set(side, update.state);
 
       // The pointer rides the (lightly filtered) index fingertip, so the dot always sits on the
@@ -220,7 +228,7 @@ export class FrameProcessor {
         worldMetric: hasWorld,
         handScale: Math.max(0.03, dist3(world[0], world[9])),
         handSpan,
-        confidence: hand.score,
+        confidence: detections[i].score,
         pinchCandidateAt: candidateAt,
         wrist: norm[0],
         roll: handRoll(norm),
@@ -229,29 +237,31 @@ export class FrameProcessor {
       // Commit the newest state as soon as it is detected. The same object is replayed on ticks
       // where the camera has not produced a new frame, so a pinch cannot be ended by a stale tick.
       this.lastFrames.set(side, frames[frames.length - 1]);
-      this.lastSeen.set(side, t);
-      this.missCounts.set(side, 0);
-      this.lostSent.delete(side);
-      this.scores.set(side, hand.score);
+      this.scores.set(side, detections[i].score);
     });
 
-    // Hand-loss tolerance: persist the last pose between detections, but never mutate it
-    // into a synthetic release. A hand is only declared lost once it has been unseen for the
-    // whole time window AND for at least MIN_LOSS_FRAMES consecutive ticks — a single dropped
-    // detection (detector hiccup, motion blur) must not start the countdown or retire the hand.
+    // Age on the capture clock, not the number of display refreshes. No held frame can release.
     for (const side of ['left', 'right'] as const) {
       if (frames.some((f) => f.side === side)) continue;
       const last = this.lastFrames.get(side);
-      const seen = this.lastSeen.get(side) ?? -Infinity;
-      const misses = (this.missCounts.get(side) ?? 0) + 1;
-      this.missCounts.set(side, misses);
-      const withinWindow = t - seen < HAND_LOSS_MS;
-      const withinGrace = misses < MIN_LOSS_FRAMES;
-      if (last && (withinWindow || withinGrace)) {
-        frames.push({ ...last, pinchStart: false, pinchEnd: false });
-      } else if (last && !this.lostSent.has(side)) {
-        // A single present:false transition lets the gesture engine clear in-flight candidates
-        // without treating the loss as a deliberate release. It is not repeated every tick.
+      if (!last) continue;
+      const age = t - last.tMs;
+      const stale = age >= HAND_INPUT_GAP_MS;
+      if (stale && !this.needsOpen.has(side)) {
+        this.disarm(side);
+        this.engine.cancelHand(side, t);
+      }
+      if (age < HAND_LOSS_MS) {
+        frames.push({
+          ...last,
+          held: stale ? 'stale' : 'grace',
+          pinching: !stale && last.pinching,
+          pinchValue: stale ? 0 : last.pinchValue,
+          pinchStart: false,
+          pinchEnd: false,
+          aimLocked: !stale && last.aimLocked
+        });
+      } else {
         frames.push({
           ...last,
           present: false,
@@ -266,13 +276,8 @@ export class FrameProcessor {
           aim: { ...last.cursor },
           rawCursor: { ...last.rawCursor }
         });
-        this.lostSent.add(side);
         this.lastFrames.delete(side);
-        this.lastSeen.delete(side);
-        this.missCounts.delete(side);
         this.scores.delete(side);
-        this.pinchStates.set(side, initialPinch());
-        this.aimLocks.delete(side);
       }
     }
 
@@ -411,6 +416,33 @@ export class FrameProcessor {
     this.sideResolver.reset();
   }
 
+  /**
+   * Camera session, view visibility and mirror/handedness changes invalidate both input streams:
+   * a new stream shares no wrist position, side slot, filter state or aim history with the old
+   * one, and the previous session's pose would otherwise lerp across into the new one.
+   */
+  resetTracking(): void {
+    this.resetInteraction();
+    this.sideResolver.reset();
+    for (const side of ['left', 'right'] as const) this.disarm(side);
+    this.lastFrames.clear();
+    this.scores.clear();
+    this.frames.length = 0;
+    this.gestureFrame = null;
+    this.updateHover();
+  }
+
+  /** Force one hand through the re-acquisition rule: seen OPEN before it may pinch again. */
+  private disarm(side: HandSide): void {
+    this.needsOpen.add(side);
+    this.pinchStates.delete(side);
+    this.normFilters.reset(`n:${side}`);
+    this.worldFilters.reset(`w:${side}`);
+    this.aim.reset(side);
+    this.aimLocks.delete(side);
+    this.sticky = null;
+  }
+
   get pinchLog(): ReturnType<GestureEngine['getPinchLog']> {
     return this.engine.getPinchLog();
   }
@@ -422,7 +454,9 @@ export class FrameProcessor {
 
 function primaryHand(frames: HandFrame[]): HandFrame | null {
   return (
-    frames.find((f) => f.present && f.side === 'right') ?? frames.find((f) => f.present) ?? null
+    frames.find((f) => f.present && f.held !== 'stale' && f.side === 'right') ??
+    frames.find((f) => f.present && f.held !== 'stale') ??
+    null
   );
 }
 

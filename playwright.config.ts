@@ -1,5 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
+const production = process.env.CELLY_TEST_PRODUCTION === '1';
+const baseURL = production ? 'http://127.0.0.1:4183' : 'http://localhost:5173';
+
 /**
  * Smoke + screenshot harness.
  * Chromium is launched with a fake camera so the tracking pipeline initialises
@@ -18,7 +21,7 @@ export default defineConfig({
   workers: 1,
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:5173',
+    baseURL,
     viewport: { width: 1440, height: 900 },
     trace: 'retain-on-failure'
   },
@@ -80,9 +83,10 @@ export default defineConfig({
     }
   ],
   webServer: {
-    command: 'npm run dev',
-    url: 'http://localhost:5173',
-    reuseExistingServer: true,
+    command: production ? 'node scripts/serve-local.mjs' : 'npm run dev',
+    env: production ? { CELLY_PORT: '4183' } : {},
+    url: baseURL,
+    reuseExistingServer: !production,
     timeout: 120_000
   }
 });

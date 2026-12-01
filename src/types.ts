@@ -84,6 +84,8 @@ export interface HandFrame {
   pinchEnd: boolean;
   /** Set on the single frame emitted once the hand-loss tolerance expires. */
   lost?: boolean;
+  /** Rendered pose with no new observation; stale poses are excluded from interaction. */
+  held?: 'grace' | 'stale';
   /** Screen-space pinch cursor in CSS pixels (filtered): the index fingertip (landmark 8). */
   cursor: Vec2;
   /**
